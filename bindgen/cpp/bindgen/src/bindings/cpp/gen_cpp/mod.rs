@@ -179,7 +179,9 @@ impl<'a> CppWrapperHeader<'a> {
 
         let mut sorted: Vec<Type> = Vec::new();
         while !definition_topology.peek_all().is_empty() {
-            let list = definition_topology.pop_all();
+            // They come in hash order, which would reorder the header on every run.
+            let mut list = definition_topology.pop_all();
+            list.sort_unstable();
             for name in list {
                 match self.ci.get_type(name) {
                     // External types are defined in their own namespace's header with their own
