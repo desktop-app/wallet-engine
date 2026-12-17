@@ -1800,6 +1800,8 @@ mod tests {
                         .expect("the empty-cell BOC fixture is valid"),
                 );
             }),
+            // Mode 3 signs like no mode, but the bound message must still match.
+            Box::new(|prepared| prepared.messages[0].send_mode = Some(3)),
             Box::new(|prepared| prepared.seqno = 8),
             Box::new(|prepared| prepared.needs_state_init = true),
         ];
@@ -1861,6 +1863,7 @@ mod tests {
                     body: SendMessageBody::Empty,
                     bounce: false,
                     state_init: None,
+                    send_mode: None,
                 }],
             },
         }
@@ -1903,6 +1906,7 @@ mod tests {
                 body: SendMessageBody::Empty,
                 bounce: false,
                 state_init: None,
+                send_mode: None,
             }],
             seqno: 7,
             needs_state_init: false,

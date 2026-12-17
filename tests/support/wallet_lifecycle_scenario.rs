@@ -682,6 +682,7 @@ pub(crate) fn execute_key_rotation_shares_send_slot_on_localnet() -> Result<(), 
                 body: SendMessageBody::Empty,
                 bounce: false,
                 state_init: None,
+                send_mode: None,
             }],
         },
     };

@@ -122,7 +122,7 @@ pub(crate) fn prepare_transfer(
     if account.needs_state_init() && !wallet.is_pre_rotation() {
         return Err(TransferError::RotatedWalletRequiresActiveAccount);
     }
-    let _ = request.intent.exact_value_total()?;
+    let _ = request.intent.exact_value_total_for_external()?;
     let messages = request.intent.messages.clone();
     let (internal, send_modes) = build_internal_messages(&messages)?;
 
@@ -226,12 +226,19 @@ pub(crate) fn prepare_internal_signed_transfer(
 }
 
 /// Builds both supported delivery forms from one account snapshot and expiry.
+///
+/// The internal form signs `gasless_request` when given, otherwise `request`.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "both delivery forms must be signed from one explicit account snapshot and expiry"
+)]
 pub(crate) fn prepare_transfer_pair(
     mnemonic_bytes: &[u8],
     record_id: &NonEmptyString,
     source: &TonAddressString,
     network: Network,
     request: &SendRequest,
+    gasless_request: Option<&SendRequest>,
     account: &FreshSendAccount,
     valid_until: u64,
 ) -> Result<(PreparedTransfer, PreparedTransfer), TransferError> {
@@ -249,7 +256,7 @@ pub(crate) fn prepare_transfer_pair(
         record_id,
         source,
         network,
-        request,
+        gasless_request.unwrap_or(request),
         account,
         valid_until,
     )?;
@@ -269,7 +276,7 @@ pub(crate) fn prepare_transfer_emulation(
     account: &FreshSendAccount,
     valid_until: u64,
 ) -> Result<Boc, TransferError> {
-    let _ = request.intent.exact_value_total()?;
+    let _ = request.intent.exact_value_total_for_external()?;
     let (internal, send_modes) = build_internal_messages(&request.intent.messages)?;
     let wallet_id = match network {
         Network::Mainnet => WALLET_SUBWALLET_ID_DEFAULT,
@@ -322,6 +329,24 @@ pub(crate) fn prepare_transfer_emulation(
         .map_err(TransferError::InvalidBoc)
 }
 
+/// Composes a contract `StateInit` from serialized `code` and `data` cells.
+///
+/// Each argument must be one single-root BOC. The result holds exactly these
+/// two cells, with no split depth, special flag or library, and can be passed
+/// as [`SendMessage::state_init`]. The message destination is not derived from
+/// it. Returns `None` when an argument or the composed `StateInit` is not a
+/// valid single-root BOC.
+#[uniffi::export]
+#[must_use]
+pub fn build_contract_state_init(code: Vec<u8>, data: Vec<u8>) -> Option<Boc> {
+    let code = Boc::try_from(code).ok()?;
+    let data = Boc::try_from(data).ok()?;
+    let code = TonCell::from_boc(code.as_bytes().to_vec()).ok()?;
+    let data = TonCell::from_boc(data.as_bytes().to_vec()).ok()?;
+    let state_init = StateInit::new(code, data);
+    Boc::try_from(state_init.to_boc().ok()?).ok()
+}
+
 /// Serializes one ordered message batch and selects each wallet send mode.
 fn build_internal_messages(
     send_messages: &[SendMessage],
@@ -338,7 +363,8 @@ fn build_internal_messages(
 
 /// Serializes one complete send message and selects its wallet send mode.
 fn build_internal_message(send_message: &SendMessage) -> Result<(TonCell, u8), TransferError> {
-    let (amount_nanograms, send_mode) = match &send_message.amount {
+    let explicit_mode = send_message.explicit_send_mode()?;
+    let (amount_nanograms, default_mode) = match &send_message.amount {
         SendAmount::Exact { nanograms } => {
             let amount = nanograms
                 .try_to::<u128>()
@@ -347,6 +373,7 @@ fn build_internal_message(send_message: &SendMessage) -> Result<(TonCell, u8), T
         }
         SendAmount::All => (0, ALL_BALANCE_SEND_MODE),
     };
+    let send_mode = explicit_mode.unwrap_or(default_mode);
     let mut info = CommonMsgInfoInt::new(
         send_message.destination.as_address().to_msg_address(),
         TLBCoins::new(amount_nanograms),
@@ -397,11 +424,17 @@ pub(crate) fn derive_source(
 mod tests {
     use std::str::FromStr;
 
+    use crate::SendModeRefusal::{
+        self, CarryAllBalance, CarryInboundValue, DestroyAccount, MissingIgnoreErrors, OutOfRange,
+        UndefinedFlag,
+    };
     use crate::{SendExpiration, SendIntent};
     use ed25519_dalek::{Signature, VerifyingKey};
     use ton::block_tlb::CommonMsgInfo;
+    use ton::ton_core::cell::BoC;
     use ton::ton_core::types::tlb_core::MsgAddress;
     use ton::ton_wallet::WalletExtMsgBody;
+    use ton_connect_core::test_boc::REFERENCE_PAST_THE_LAST_CELL;
 
     use super::*;
 
@@ -575,6 +608,7 @@ mod tests {
                     None,
                 )],
             },
+            estimate_shortfall: false,
         };
         let account = FreshSendAccount {
             status: crate::AccountStatus::Uninitialized,
@@ -611,6 +645,7 @@ mod tests {
                 expiration: SendExpiration::EngineDefault,
                 messages: vec![send_message(amount, SendMessageBody::Empty, None)],
             },
+            estimate_shortfall: false,
         };
         let mut payload = TonCell::builder();
         payload
@@ -635,6 +670,7 @@ mod tests {
                 }],
                 ..plain.intent.clone()
             },
+            estimate_shortfall: false,
         };
         let with_state_init = SendPreviewRequest {
             intent: SendIntent {
@@ -644,6 +680,7 @@ mod tests {
                 }],
                 ..plain.intent.clone()
             },
+            estimate_shortfall: false,
         };
 
         let emulate = |request: &SendPreviewRequest| {
@@ -760,6 +797,7 @@ mod tests {
             &source,
             Network::Testnet,
             &request,
+            None,
             &account,
             valid_until,
         )
@@ -790,6 +828,519 @@ mod tests {
         assert_eq!(external_body.valid_until, internal_body.valid_until);
         assert_eq!(external_body.msg_seqno, account.seqno);
         assert_eq!(external_body.valid_until, valid_until as u32);
+    }
+
+    /// Signed BOCs captured from the serializer before explicit send modes existed.
+    ///
+    /// Order: exact raw-payload message with a ready `StateInit` as the external
+    /// and internal form, whole-balance message as the external and internal
+    /// form, then the exact message's external emulation. Never regenerate them.
+    const LEGACY_GOLDEN_BOCS: [&str; 5] = [
+        "te6ccgEBBgEAvQABRYgAZ4xQk4U3opHAuJR05zBkP9ox03AUWUCLZzGptmq5eCIMAQGiCvtOSMqMAgxnDujt/c+fM8zATFlTerh+iSFerml8ldYgCNHYA6LNjf7Ct+nfKZkqXgt4ZIBKw53oUfnuOua2AmOJbnV//3/9cT+zAAAAAAcDAgNpYgARERERERERERERERERERERERERERERERERERERERERESHc1lAIAAAAAAAAAAAAAAAAAjYDBAUAAhEAAioAAmM=",
+        "te6ccgEBBgEAygABYEIAGeMUJOFN6KRwLiUdOcwZD/aMdNwFFlAi2cxqbZquXgiAAAAAAAAAAAAAAAAAAQEBojB1jdYxO0+m+mGITmCv5bE7jjCTsWvGeuU0LGm8iScNSj5aL6frtw+DxtLAx2QxD8XEi8mEXDbQaCthWNqiEQZjiW50f/9//XE/swAAAAAHAwIDaWIAEREREREREREREREREREREREREREREREREREREREREREh3NZQCAAAAAAAAAAAAAAAAAI2AwQFAAIRAAIqAAJj",
+        "te6ccgEBBAEArwABRYgAZ4xQk4U3opHAuJR05zBkP9ox03AUWUCLZzGptmq5eCIMAQGiMa8/Kfv0j6JLKUejvwMMYoVGIWkqnsZrQ7GEdRVHDtWRU+s6Pf+HQGToRuNv50Di7zhA0Ez14WX0+07SPeQpDmOJbnV//3/9cT+zAAAAAAeCAgFgQgAREREREREREREREREREREREREREREREREREREREREREQAAAAAAAAAAAAAAAAABAwAA",
+        "te6ccgEBBAEAvAABYEIAGeMUJOFN6KRwLiUdOcwZD/aMdNwFFlAi2cxqbZquXgiAAAAAAAAAAAAAAAAAAQEBouE4y1xwwelg6AoN/TMPXavLO/no5qumOZpmFoCCXY79rAEGDE+pyiErxmU/bX/E4A/hgUUYyVDFWc25PfHrDg1jiW50f/9//XE/swAAAAAHggIBYEIAEREREREREREREREREREREREREREREREREREREREREREAAAAAAAAAAAAAAAAAAQMAAA==",
+        "te6ccgEBBgEAvQABRYgAZ4xQk4U3opHAuJR05zBkP9ox03AUWUCLZzGptmq5eCIMAQGiAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAGOJbnV//3/9cT+zAAAAAAcDAgNpYgARERERERERERERERERERERERERERERERERERERERERESHc1lAIAAAAAAAAAAAAAAAAAjYDBAUAAhEAAioAAmM=",
+    ];
+
+    #[test]
+    fn mode_less_messages_keep_their_legacy_signed_bocs() {
+        let wallet = derive_wallet(PRE_ROTATION_MNEMONIC, Network::Testnet)
+            .expect("fixture mnemonic derives a wallet");
+        let public_key = wallet.key_pair.public_key;
+        let source = TonAddressString::from_address(&wallet.address, Network::Testnet);
+        let record_id = NonEmptyString::try_from("record").expect("record id is valid");
+        let account = FreshSendAccount {
+            status: crate::AccountStatus::Active,
+            seqno: 7,
+        };
+        let valid_until = 1_900_000_000;
+        let one_byte_boc = |value: u8| {
+            let mut cell = TonCell::builder();
+            cell.write_num(&value, 8).expect("one byte fits");
+            let cell = cell.build().expect("cell builds");
+            Boc::try_from(cell.to_boc().expect("cell BOC encodes")).expect("cell BOC validates")
+        };
+        let state_init = StateInit::new(
+            TonCell::from_boc(one_byte_boc(17).as_bytes().to_vec()).expect("code decodes"),
+            TonCell::from_boc(one_byte_boc(42).as_bytes().to_vec()).expect("data decodes"),
+        );
+        let state_init = Boc::try_from(state_init.to_boc().expect("StateInit BOC encodes"))
+            .expect("StateInit BOC validates");
+        let mut exact = send_message(
+            SendAmount::exact("1000000001").expect("valid exact amount"),
+            SendMessageBody::RawPayload {
+                boc: one_byte_boc(99),
+            },
+            Some(state_init),
+        );
+        exact.bounce = true;
+        let whole_balance = send_message(SendAmount::All, SendMessageBody::Empty, None);
+        let request = |message: SendMessage| SendRequest {
+            operation_id: NonEmptyString::try_from("golden").expect("operation id is valid"),
+            force: false,
+            intent: SendIntent {
+                expiration: SendExpiration::Exact {
+                    unix_timestamp: valid_until,
+                },
+                messages: vec![message],
+            },
+        };
+        let sign = |request: &SendRequest| {
+            let external = prepare_transfer(
+                PRE_ROTATION_MNEMONIC.as_bytes(),
+                &record_id,
+                &source,
+                Network::Testnet,
+                request,
+                &account,
+                valid_until,
+            )
+            .expect("external form signs");
+            let internal = prepare_internal_signed_transfer(
+                PRE_ROTATION_MNEMONIC.as_bytes(),
+                &record_id,
+                &source,
+                Network::Testnet,
+                request,
+                &account,
+                valid_until,
+            )
+            .expect("internal form signs");
+            (
+                external.signed_boc.to_base64(),
+                internal.signed_boc.to_base64(),
+            )
+        };
+
+        let (exact_external, exact_internal) = sign(&request(exact.clone()));
+        let (all_external, all_internal) = sign(&request(whole_balance));
+        let exact_emulation = prepare_transfer_emulation(
+            &source,
+            &public_key,
+            Network::Testnet,
+            &SendPreviewRequest {
+                intent: request(exact).intent,
+                estimate_shortfall: false,
+            },
+            &account,
+            valid_until,
+        )
+        .expect("external emulation builds")
+        .to_base64();
+
+        assert_eq!(
+            [
+                exact_external,
+                exact_internal,
+                all_external,
+                all_internal,
+                exact_emulation,
+            ],
+            LEGACY_GOLDEN_BOCS
+        );
+    }
+
+    /// Explicit modes given to the real signers, with the refusal expected for
+    /// an external and for an internal request; `None` means it is signed.
+    const SIGNING_MODE_CASES: [(i32, Option<SendModeRefusal>, Option<SendModeRefusal>); 16] = [
+        (-1, Some(OutOfRange), Some(OutOfRange)),
+        (0, Some(MissingIgnoreErrors), None),
+        (1, Some(MissingIgnoreErrors), None),
+        (2, None, None),
+        (3, None, None),
+        (4, Some(UndefinedFlag), Some(UndefinedFlag)),
+        (8, Some(UndefinedFlag), Some(UndefinedFlag)),
+        (16, Some(MissingIgnoreErrors), None),
+        (17, Some(MissingIgnoreErrors), None),
+        (18, None, None),
+        (19, None, None),
+        (32, Some(DestroyAccount), Some(DestroyAccount)),
+        (64, Some(CarryInboundValue), Some(CarryInboundValue)),
+        (128, Some(CarryAllBalance), Some(CarryAllBalance)),
+        (130, Some(CarryAllBalance), Some(CarryAllBalance)),
+        (256, Some(OutOfRange), Some(OutOfRange)),
+    ];
+
+    /// Signs each accepted explicit mode exactly and names each refused one.
+    #[test]
+    fn explicit_send_modes_are_signed_exactly_or_refused_by_name_in_each_form() {
+        let fixture = SigningFixture::new();
+        let mut external_modes = Vec::new();
+        let mut internal_modes = Vec::new();
+        let mut pair_modes = Vec::new();
+
+        for (mode, external_refusal, internal_refusal) in SIGNING_MODE_CASES {
+            let served = [Served::call(Some(mode))];
+            let request = served_request(&served);
+
+            let external = refusal(fixture.external(&request)).map(|prepared| {
+                fixture.signed_modes(&prepared.signed_boc, Delivery::External, &served)
+            });
+            assert_eq!(
+                external,
+                expected_signing(mode, external_refusal),
+                "external form, mode {mode}"
+            );
+            let internal = refusal(fixture.internal(&request)).map(|prepared| {
+                fixture.signed_modes(&prepared.signed_boc, Delivery::Internal, &served)
+            });
+            assert_eq!(
+                internal,
+                expected_signing(mode, internal_refusal),
+                "internal form, mode {mode}"
+            );
+            // The pair always builds an external BOC as well, so it follows the external rule.
+            let pair = refusal(fixture.pair(&request)).map(|(external, internal)| {
+                let modes = fixture.signed_modes(&external.signed_boc, Delivery::External, &served);
+                assert_eq!(
+                    fixture.signed_modes(&internal.signed_boc, Delivery::Internal, &served),
+                    modes
+                );
+                modes
+            });
+            assert_eq!(
+                pair,
+                expected_signing(mode, external_refusal),
+                "pair, mode {mode}"
+            );
+
+            for (outcome, accepted) in [
+                (external.is_ok(), &mut external_modes),
+                (internal.is_ok(), &mut internal_modes),
+                (pair.is_ok(), &mut pair_modes),
+            ] {
+                if outcome {
+                    accepted.push(mode);
+                }
+            }
+        }
+
+        assert_eq!(external_modes, [2, 3, 18, 19]);
+        assert_eq!(internal_modes, [0, 1, 2, 3, 16, 17, 18, 19]);
+        assert_eq!(pair_modes, [2, 3, 18, 19]);
+    }
+
+    /// Signs an explicit mode 3 byte-for-byte like a message without a mode.
+    #[test]
+    fn explicit_mode_three_signs_the_same_bytes_as_no_mode() {
+        let fixture = SigningFixture::new();
+        let mode_less = [Served::call(None)];
+        let mode_less_request = served_request(&mode_less);
+        let explicit_request = served_request(&[Served::call(Some(3))]);
+
+        let external = fixture
+            .external(&mode_less_request)
+            .expect("mode-less external request signs");
+        let internal = fixture
+            .internal(&mode_less_request)
+            .expect("mode-less internal request signs");
+
+        assert_eq!(
+            fixture
+                .external(&explicit_request)
+                .expect("explicit external request signs")
+                .signed_boc,
+            external.signed_boc
+        );
+        assert_eq!(
+            fixture
+                .internal(&explicit_request)
+                .expect("explicit internal request signs")
+                .signed_boc,
+            internal.signed_boc
+        );
+        assert_eq!(
+            fixture
+                .emulation(&explicit_request)
+                .expect("explicit request emulates"),
+            fixture
+                .emulation(&mode_less_request)
+                .expect("mode-less request emulates")
+        );
+        assert_eq!(
+            fixture.signed_modes(&external.signed_boc, Delivery::External, &mode_less),
+            [3]
+        );
+        assert_eq!(
+            fixture.signed_modes(&internal.signed_boc, Delivery::Internal, &mode_less),
+            [3]
+        );
+    }
+
+    /// Keeps each action's own mode and served fields in batch order.
+    #[test]
+    fn ordered_batches_carry_each_message_mode_in_both_forms() {
+        let fixture = SigningFixture::new();
+        let mixed = [
+            Served::new(DESTINATION, 1_000, false, 0x0000_0001, None),
+            Served::new(OTHER_DESTINATION, 2_000, true, 0x0000_0002, Some(2)),
+            Served::new(THIRD_DESTINATION, 3_000, false, 0x0000_0003, Some(19)),
+        ];
+        let request = served_request(&mixed);
+
+        let (external, internal) = fixture
+            .pair(&request)
+            .expect("mixed batch signs in both forms");
+        assert_eq!(
+            fixture.signed_modes(&external.signed_boc, Delivery::External, &mixed),
+            [3, 2, 19]
+        );
+        assert_eq!(
+            fixture.signed_modes(&internal.signed_boc, Delivery::Internal, &mixed),
+            [3, 2, 19]
+        );
+        let preview = fixture.emulation(&request).expect("mixed batch emulates");
+        assert_eq!(
+            fixture.signed_modes(&preview, Delivery::External, &mixed),
+            [3, 2, 19]
+        );
+
+        // Four actions span two message-array chunks of the bulk request.
+        let internal_only = [
+            Served::new(DESTINATION, 4_000, true, 0x0000_0004, Some(0)),
+            Served::new(OTHER_DESTINATION, 5_000, false, 0x0000_0005, Some(1)),
+            Served::new(THIRD_DESTINATION, 6_000, true, 0x0000_0006, Some(16)),
+            Served::new(DESTINATION, 7_000, false, 0x0000_0007, Some(17)),
+        ];
+        let request = served_request(&internal_only);
+
+        let internal = fixture
+            .internal(&request)
+            .expect("internal-only modes sign as an internal request");
+        assert_eq!(
+            fixture.signed_modes(&internal.signed_boc, Delivery::Internal, &internal_only),
+            [0, 1, 16, 17]
+        );
+        let first_without_ignore_errors = Some(SendIntentError::UnsupportedSendMode {
+            mode: 0,
+            reason: MissingIgnoreErrors,
+        });
+        assert_eq!(
+            refusal(fixture.external(&request)).err(),
+            first_without_ignore_errors
+        );
+        assert_eq!(
+            refusal(fixture.pair(&request)).err(),
+            first_without_ignore_errors
+        );
+        assert_eq!(
+            refusal(fixture.emulation(&request)).err(),
+            first_without_ignore_errors
+        );
+    }
+
+    /// Refuses a whole batch when only its second message names a refused mode.
+    #[test]
+    fn a_refused_second_message_refuses_the_batch_in_every_form() {
+        let fixture = SigningFixture::new();
+        let request = served_request(&[
+            Served::call(Some(3)),
+            Served::new(OTHER_DESTINATION, 2_000, false, 0x0000_0002, Some(64)),
+        ]);
+        let carries_inbound_value = Some(SendIntentError::UnsupportedSendMode {
+            mode: 64,
+            reason: CarryInboundValue,
+        });
+        assert_eq!(
+            refusal(fixture.external(&request)).err(),
+            carries_inbound_value
+        );
+        assert_eq!(
+            refusal(fixture.internal(&request)).err(),
+            carries_inbound_value
+        );
+        assert_eq!(refusal(fixture.pair(&request)).err(), carries_inbound_value);
+        assert_eq!(
+            refusal(fixture.emulation(&request)).err(),
+            carries_inbound_value
+        );
+
+        let internal_only_second = [
+            Served::call(Some(2)),
+            Served::new(OTHER_DESTINATION, 2_000, false, 0x0000_0002, Some(17)),
+        ];
+        let request = served_request(&internal_only_second);
+        let lacks_ignore_errors = Some(SendIntentError::UnsupportedSendMode {
+            mode: 17,
+            reason: MissingIgnoreErrors,
+        });
+        assert_eq!(
+            refusal(fixture.external(&request)).err(),
+            lacks_ignore_errors
+        );
+        assert_eq!(refusal(fixture.pair(&request)).err(), lacks_ignore_errors);
+        assert_eq!(
+            refusal(fixture.emulation(&request)).err(),
+            lacks_ignore_errors
+        );
+        let internal = fixture
+            .internal(&request)
+            .expect("an internal request accepts mode 17");
+        assert_eq!(
+            fixture.signed_modes(
+                &internal.signed_boc,
+                Delivery::Internal,
+                &internal_only_second
+            ),
+            [2, 17]
+        );
+    }
+
+    /// Emulates each accepted external mode exactly and names every other value.
+    #[test]
+    fn external_emulation_carries_accepted_modes_and_refuses_every_other_value() {
+        let fixture = SigningFixture::new();
+        let mut emulated = Vec::new();
+
+        for mode in (-1..=256).chain([i32::MIN, 1024, i32::MAX]) {
+            let served = [Served::call(Some(mode))];
+            match refusal(fixture.emulation(&served_request(&served))) {
+                Ok(preview) => {
+                    assert_eq!(
+                        fixture.signed_modes(&preview, Delivery::External, &served),
+                        [mode]
+                    );
+                    emulated.push(mode);
+                }
+                Err(error) => {
+                    let SendIntentError::UnsupportedSendMode { mode: refused, .. } = error else {
+                        panic!("mode {mode}: unexpected refusal {error:?}");
+                    };
+                    assert_eq!(refused, mode);
+                }
+            }
+        }
+
+        assert_eq!(emulated, [2, 3, 18, 19]);
+    }
+
+    /// Composes a `StateInit` cell holding exactly the served code and data.
+    #[test]
+    fn contract_state_init_holds_exactly_the_served_code_and_data_cells() {
+        let (code, data) = served_contract_cells();
+        let state_init = build_contract_state_init(
+            code.to_boc().expect("code BOC encodes"),
+            data.to_boc().expect("data BOC encodes"),
+        )
+        .expect("valid code and data compose");
+
+        let root = TonCell::from_boc(state_init.as_bytes().to_vec()).expect("helper BOC parses");
+        assert_eq!(root.data_len_bits(), 5);
+        assert_eq!(root.refs().len(), 2);
+        let mut parser = root.parser();
+        let flags = (0..5)
+            .map(|_| parser.read_bit().expect("flag bit"))
+            .collect::<Vec<_>>();
+        // No split depth, no special flags, code present, data present, no library.
+        assert_eq!(flags, [false, false, true, true, false]);
+        assert_eq!(parser.read_next_ref().expect("code reference"), &code);
+        assert_eq!(parser.read_next_ref().expect("data reference"), &data);
+        parser
+            .ensure_empty()
+            .expect("nothing follows the code and data references");
+        assert_eq!(root.refs()[0].refs().len(), 2, "code keeps its children");
+    }
+
+    /// Signs the composed deployment to the served destination in both forms.
+    #[test]
+    fn contract_state_init_is_signed_with_the_served_destination_in_both_forms() {
+        let fixture = SigningFixture::new();
+        let (code, data) = served_contract_cells();
+        let state_init = build_contract_state_init(
+            code.to_boc().expect("code BOC encodes"),
+            data.to_boc().expect("data BOC encodes"),
+        )
+        .expect("valid code and data compose");
+        let state_init_root =
+            TonCell::from_boc(state_init.as_bytes().to_vec()).expect("helper BOC parses");
+        let derived = TonAddress::new(
+            0,
+            state_init_root
+                .hash()
+                .expect("StateInit cell hashes")
+                .clone(),
+        );
+        assert_ne!(
+            TonAddress::from_str(ESCROW_DESTINATION).expect("served destination parses"),
+            derived,
+            "the served destination must differ from the hash-derived one"
+        );
+        let served = Served {
+            state_init: Some(state_init),
+            ..Served::new(
+                ESCROW_DESTINATION,
+                1_234_567_891,
+                true,
+                0x7362_d09c,
+                Some(18),
+            )
+        };
+
+        let (external, internal) = fixture
+            .pair(&served_request(std::slice::from_ref(&served)))
+            .expect("the deployment signs in both forms");
+
+        for (boc, delivery) in [
+            (&external.signed_boc, Delivery::External),
+            (&internal.signed_boc, Delivery::Internal),
+        ] {
+            let actions = decode_wallet_actions(boc, &fixture.source, delivery);
+            let [(mode, action)] = actions.as_slice() else {
+                panic!("{delivery:?} form must carry exactly one action");
+            };
+            assert_eq!(*mode, 18, "{delivery:?}");
+            served.assert_carried_by(action);
+
+            let init = &action
+                .init
+                .as_ref()
+                .expect("the action carries the StateInit")
+                .value;
+            assert_eq!(init.split_depth, None, "{delivery:?}");
+            assert_eq!(init.tick_tock, None, "{delivery:?}");
+            assert_eq!(init.code.as_deref(), Some(&code), "{delivery:?}");
+            assert_eq!(init.data.as_deref(), Some(&data), "{delivery:?}");
+            assert!(init.library.is_empty(), "{delivery:?}");
+            assert_eq!(
+                init.to_cell().expect("attached StateInit serializes"),
+                state_init_root,
+                "{delivery:?}"
+            );
+        }
+    }
+
+    /// Refuses an empty, malformed or multi-root BOC in either argument.
+    #[test]
+    fn contract_state_init_refuses_an_invalid_code_or_data_argument() {
+        let (code, data) = served_contract_cells();
+        let two_roots = BoC::from_roots([code.clone(), TonCell::empty().clone()])
+            .to_bytes(false)
+            .expect("two-root BOC encodes");
+        let code = code.to_boc().expect("code BOC encodes");
+        let data = data.to_boc().expect("data BOC encodes");
+        let invalid = [
+            ("empty", Vec::new()),
+            ("not a BOC", b"not a boc".to_vec()),
+            ("truncated", code[..code.len() - 1].to_vec()),
+            (
+                "reference past the last cell",
+                REFERENCE_PAST_THE_LAST_CELL.to_vec(),
+            ),
+            ("two roots", two_roots),
+        ];
+
+        assert!(build_contract_state_init(code.clone(), data.clone()).is_some());
+        for (name, bytes) in invalid {
+            assert!(
+                build_contract_state_init(bytes.clone(), data.clone()).is_none(),
+                "code: {name}"
+            );
+            assert!(
+                build_contract_state_init(code.clone(), bytes).is_none(),
+                "data: {name}"
+            );
+        }
     }
 
     #[test]
@@ -943,6 +1494,303 @@ mod tests {
             body,
             bounce: false,
             state_init,
+            send_mode: None,
         }
+    }
+
+    /// Fixed expiry shared by the explicit-mode signing tests.
+    const VALID_UNTIL: u64 = 1_900_000_000;
+    const OTHER_DESTINATION: &str =
+        "0:3333333333333333333333333333333333333333333333333333333333333333";
+    const THIRD_DESTINATION: &str =
+        "0:4444444444444444444444444444444444444444444444444444444444444444";
+    const ESCROW_DESTINATION: &str =
+        "0:5555555555555555555555555555555555555555555555555555555555555555";
+
+    /// The throwaway pre-rotation wallet on an active account at seqno 7.
+    struct SigningFixture {
+        source: TonAddressString,
+        public_key: [u8; 32],
+        record_id: NonEmptyString,
+        account: FreshSendAccount,
+    }
+
+    impl SigningFixture {
+        fn new() -> Self {
+            let wallet = derive_wallet(PRE_ROTATION_MNEMONIC, Network::Testnet)
+                .expect("fixture mnemonic derives a wallet");
+            Self {
+                source: TonAddressString::from_address(&wallet.address, Network::Testnet),
+                public_key: wallet.key_pair.public_key,
+                record_id: NonEmptyString::try_from("record").expect("record id is valid"),
+                account: FreshSendAccount {
+                    status: crate::AccountStatus::Active,
+                    seqno: 7,
+                },
+            }
+        }
+
+        fn external(&self, request: &SendRequest) -> Result<PreparedTransfer, TransferError> {
+            prepare_transfer(
+                PRE_ROTATION_MNEMONIC.as_bytes(),
+                &self.record_id,
+                &self.source,
+                Network::Testnet,
+                request,
+                &self.account,
+                VALID_UNTIL,
+            )
+        }
+
+        fn internal(&self, request: &SendRequest) -> Result<PreparedTransfer, TransferError> {
+            prepare_internal_signed_transfer(
+                PRE_ROTATION_MNEMONIC.as_bytes(),
+                &self.record_id,
+                &self.source,
+                Network::Testnet,
+                request,
+                &self.account,
+                VALID_UNTIL,
+            )
+        }
+
+        fn pair(
+            &self,
+            request: &SendRequest,
+        ) -> Result<(PreparedTransfer, PreparedTransfer), TransferError> {
+            prepare_transfer_pair(
+                PRE_ROTATION_MNEMONIC.as_bytes(),
+                &self.record_id,
+                &self.source,
+                Network::Testnet,
+                request,
+                None,
+                &self.account,
+                VALID_UNTIL,
+            )
+        }
+
+        fn emulation(&self, request: &SendRequest) -> Result<Boc, TransferError> {
+            prepare_transfer_emulation(
+                &self.source,
+                &self.public_key,
+                Network::Testnet,
+                &SendPreviewRequest {
+                    intent: request.intent.clone(),
+                    estimate_shortfall: false,
+                },
+                &self.account,
+                VALID_UNTIL,
+            )
+        }
+
+        /// Decodes `boc`, checks each action against `served` in order, and
+        /// returns the action modes.
+        fn signed_modes(&self, boc: &Boc, delivery: Delivery, served: &[Served]) -> Vec<i32> {
+            let actions = decode_wallet_actions(boc, &self.source, delivery);
+            assert_eq!(actions.len(), served.len(), "{delivery:?} action count");
+            for ((_, action), served) in actions.iter().zip(served) {
+                served.assert_carried_by(action);
+            }
+            actions
+                .into_iter()
+                .map(|(mode, _)| i32::from(mode))
+                .collect()
+        }
+    }
+
+    /// A served message described by literals, independent of the signer.
+    #[derive(Clone)]
+    struct Served {
+        destination: &'static str,
+        nanograms: u128,
+        bounce: bool,
+        body: TonCell,
+        state_init: Option<Boc>,
+        mode: Option<i32>,
+    }
+
+    impl Served {
+        /// A bounceable contract call with a raw body and the given `mode`.
+        fn call(mode: Option<i32>) -> Self {
+            Self::new(DESTINATION, 1_000_000_001, true, 0x0f8a_7ea5, mode)
+        }
+
+        /// A message whose raw body is the 32-bit `opcode`.
+        fn new(
+            destination: &'static str,
+            nanograms: u128,
+            bounce: bool,
+            opcode: u32,
+            mode: Option<i32>,
+        ) -> Self {
+            let mut body = TonCell::builder();
+            body.write_num(&opcode, 32).expect("opcode fits");
+            Self {
+                destination,
+                nanograms,
+                bounce,
+                body: body.build().expect("body cell builds"),
+                state_init: None,
+                mode,
+            }
+        }
+
+        /// The engine message a caller builds from these served fields.
+        fn message(&self) -> SendMessage {
+            SendMessage {
+                destination: TonAddressString::try_from(self.destination)
+                    .expect("served destination is valid"),
+                amount: SendAmount::exact(self.nanograms.to_string())
+                    .expect("served value is valid"),
+                body: SendMessageBody::RawPayload {
+                    boc: Boc::try_from(self.body.to_boc().expect("body BOC encodes"))
+                        .expect("body BOC validates"),
+                },
+                bounce: self.bounce,
+                state_init: self.state_init.clone(),
+                send_mode: self.mode,
+            }
+        }
+
+        /// Asserts that a decoded wallet action carries exactly these fields.
+        fn assert_carried_by(&self, action: &Msg<TonCell>) {
+            let CommonMsgInfo::Int(info) = &action.info else {
+                panic!("a wallet action must be an internal message");
+            };
+            assert_eq!(
+                info.dst,
+                TonAddress::from_str(self.destination)
+                    .expect("served destination parses")
+                    .to_msg_address()
+            );
+            assert_eq!(info.value.coins, TLBCoins::new(self.nanograms));
+            assert_eq!(info.bounce, self.bounce);
+            assert_eq!(action.body.value, self.body);
+            if self.state_init.is_none() {
+                assert!(action.init.is_none(), "no StateInit was served");
+            }
+        }
+    }
+
+    /// Builds one fixed-expiry request carrying `served` in order.
+    fn served_request(served: &[Served]) -> SendRequest {
+        SendRequest {
+            operation_id: NonEmptyString::try_from("served").expect("operation id is valid"),
+            force: false,
+            intent: SendIntent {
+                expiration: SendExpiration::Exact {
+                    unix_timestamp: VALID_UNTIL,
+                },
+                messages: served.iter().map(Served::message).collect(),
+            },
+        }
+    }
+
+    /// Delivery form of a signed wallet request.
+    #[derive(Debug, Clone, Copy)]
+    enum Delivery {
+        /// An incoming external message, as normal submission and emulation use.
+        External,
+        /// An owner-signed internal message, as gasless submission uses.
+        Internal,
+    }
+
+    /// Decodes a complete signed wallet BOC with the vendored readers alone.
+    ///
+    /// The envelope must address `source` and deploy nothing; each action
+    /// message must be consumed completely. Returns every action's mode and
+    /// message in request order.
+    fn decode_wallet_actions(
+        boc: &Boc,
+        source: &TonAddressString,
+        delivery: Delivery,
+    ) -> Vec<(u8, Msg<TonCell>)> {
+        let root = TonCell::from_boc(boc.as_bytes().to_vec()).expect("signed BOC parses");
+        let envelope = read_whole_message(&root);
+        assert!(envelope.init.is_none(), "an active wallet is not deployed");
+        let mut body = envelope.body.value.parser();
+        let (modes, messages) = match delivery {
+            Delivery::External => {
+                let CommonMsgInfo::ExtIn(info) = &envelope.info else {
+                    panic!("an external request must use an external envelope");
+                };
+                assert_eq!(info.dst, source.as_address().to_msg_address_int());
+                let (request, _) = WalletExtMsgBody::read_signed(&mut body)
+                    .expect("external wallet request decodes");
+                (request.msgs_modes, request.msgs)
+            }
+            Delivery::Internal => {
+                let CommonMsgInfo::Int(info) = &envelope.info else {
+                    panic!("an internal request must use an internal envelope");
+                };
+                assert_eq!(info.dst, source.as_address().to_msg_address());
+                let (request, _) =
+                    ton::ton_wallet::WalletInternalSignedBody::read_signed(&mut body)
+                        .expect("internal wallet request decodes");
+                (request.msgs_modes, request.msgs)
+            }
+        };
+        assert_eq!(modes.len(), messages.len());
+        modes
+            .into_iter()
+            .zip(messages.iter().map(read_whole_message))
+            .collect()
+    }
+
+    /// Reads one message cell and requires that nothing follows the message.
+    fn read_whole_message(cell: &TonCell) -> Msg<TonCell> {
+        let mut parser = cell.parser();
+        let message = Msg::<TonCell>::read(&mut parser).expect("message decodes");
+        parser
+            .ensure_empty()
+            .expect("message has no trailing bits or references");
+        message
+    }
+
+    /// Keeps a signer's intent refusal and fails on any other signing error.
+    fn refusal<T>(result: Result<T, TransferError>) -> Result<T, SendIntentError> {
+        result.map_err(|error| {
+            let TransferError::InvalidIntent(refusal) = error else {
+                panic!("unexpected signing error: {error}");
+            };
+            refusal
+        })
+    }
+
+    /// The outcome expected from signing one served `mode`: its exact mode, or
+    /// the named refusal.
+    fn expected_signing(
+        mode: i32,
+        refusal: Option<SendModeRefusal>,
+    ) -> Result<Vec<i32>, SendIntentError> {
+        refusal.map_or_else(
+            || Ok(vec![mode]),
+            |reason| Err(SendIntentError::UnsupportedSendMode { mode, reason }),
+        )
+    }
+
+    /// A served contract's code cell, with children, and its distinct data cell.
+    fn served_contract_cells() -> (TonCell, TonCell) {
+        let code = bytes_cell(
+            &[0xc0, 0xde],
+            vec![
+                bytes_cell(&[0x01], Vec::new()),
+                bytes_cell(&[0x02], vec![bytes_cell(&[0x6c], Vec::new())]),
+            ],
+        );
+        let data = bytes_cell(&[0xda, 0x7a], vec![bytes_cell(&[0x03], Vec::new())]);
+        (code, data)
+    }
+
+    /// Builds an ordinary cell from whole bytes and child references.
+    fn bytes_cell(bytes: &[u8], children: Vec<TonCell>) -> TonCell {
+        let mut cell = TonCell::builder();
+        cell.write_bits(bytes, bytes.len() * 8)
+            .expect("bytes fit one cell");
+        for child in children {
+            cell.write_ref(child).expect("child reference fits");
+        }
+        cell.build().expect("cell builds")
     }
 }

@@ -8,6 +8,8 @@ import {createServer as createHttpsServer} from "node:https"
 import path from "node:path"
 import process from "node:process"
 
+import {Cell, loadMessage} from "@ton/core"
+
 import {ActonLocalnet} from "./acton-localnet"
 
 const DEFAULT_PORT: number = 5198
@@ -18,6 +20,9 @@ const SCRIPTED_NFT_COLLECTION: string =
   "0:4444444444444444444444444444444444444444444444444444444444444444"
 const REPOSITORY_ROOT: string = path.resolve(import.meta.dirname, "../../../..")
 const TLS_FIXTURES: string = path.join(REPOSITORY_ROOT, "tests/ton-connect/dapp/fixtures")
+/** Telegram wallet opcodes of a signed external request with one or several messages. */
+const SEND_ONE_EXTERNAL_OPCODE: number = 0x63896e75
+const SEND_BULK_EXTERNAL_OPCODE: number = 0x73896e75
 
 const port: number = parsePort(process.argv, DEFAULT_PORT)
 const servesInsecureHttp: boolean = process.argv.includes("--http")
@@ -85,15 +90,15 @@ async function route(request: IncomingMessage, response: ServerResponse): Promis
     return
   }
 
-  scriptedResponse(request, requestUrl, response)
+  await scriptedResponse(request, requestUrl, response)
 }
 
 /** Returns the deterministic provider response used by non-localnet client scenarios. */
-function scriptedResponse(
+async function scriptedResponse(
   request: IncomingMessage,
   requestUrl: URL,
   response: ServerResponse,
-): void {
+): Promise<void> {
   if (requestUrl.pathname.endsWith("/api/v2/getAddressInformation")) {
     walletAddress = requestUrl.searchParams.get("address") ?? walletAddress
     sendJson(response, 200, {
@@ -112,7 +117,8 @@ function scriptedResponse(
       sendJson(response, 409, {error: "Wallet account must be loaded before emulation"})
       return
     }
-    sendJson(response, 200, successfulEmulation(walletAddress))
+    const messages: number = emulatedMessageCount(await readBody(request))
+    sendJson(response, 200, successfulEmulation(walletAddress, messages))
     return
   }
 
@@ -439,8 +445,36 @@ function scriptedNftArtwork(variant: string | null): string {
 </svg>`
 }
 
-/** Returns a successful trace rooted at the wallet most recently loaded by the engine. */
-function successfulEmulation(account: string): unknown {
+/** Counts the outgoing messages of the wallet request signed into an emulateTrace body's BOC. */
+function emulatedMessageCount(body: Buffer): number {
+  const request: unknown = JSON.parse(body.toString("utf8"))
+  if (
+    typeof request !== "object" ||
+    request === null ||
+    !("boc" in request) ||
+    typeof request.boc !== "string"
+  ) {
+    throw new Error("Expected an emulateTrace body with a BOC")
+  }
+  const wallet = loadMessage(Cell.fromBase64(request.boc).beginParse()).body.beginParse()
+  // Signature, then opcode, wallet id, expiration and seqno.
+  wallet.skip(512)
+  const opcode: number = wallet.loadUint(32)
+  wallet.skip(96)
+  if (opcode === SEND_ONE_EXTERNAL_OPCODE) {
+    return 1
+  }
+  if (opcode === SEND_BULK_EXTERNAL_OPCODE) {
+    return wallet.loadUint(8)
+  }
+  throw new Error(`Unsupported wallet request opcode 0x${opcode.toString(16)}`)
+}
+
+/**
+ * Returns a successful trace rooted at the wallet most recently loaded by the engine, in which the
+ * wallet created each of its `messages` outgoing messages, as the engine's preview requires.
+ */
+function successfulEmulation(account: string, messages: number): unknown {
   return {
     actions: [],
     is_incomplete: false,
@@ -452,10 +486,17 @@ function successfulEmulation(account: string): unknown {
         account,
         description: {
           aborted: false,
-          action: {result_code: 0, success: true},
+          action: {
+            msgs_created: messages,
+            result_code: 0,
+            skipped_actions: 0,
+            success: true,
+            tot_actions: messages,
+          },
           compute_ph: {exit_code: 0, success: true},
           type: "ord",
         },
+        out_msgs: Array.from({length: messages}, () => ({source: account})),
         total_fees: "1000000",
       },
     },

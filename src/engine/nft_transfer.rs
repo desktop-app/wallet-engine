@@ -34,6 +34,7 @@ impl WalletClient {
         let preview = self
             .preview_send(SendPreviewRequest {
                 intent: canonical.intent,
+                estimate_shortfall: false,
             })
             .await?;
         validate_nft_emulation(&preview, &request.intent.nft_address)?;
@@ -305,6 +306,7 @@ mod tests {
                 trace_succeeded: true,
                 is_incomplete: false,
             },
+            operation_spend_nanograms: None,
         }
     }
 

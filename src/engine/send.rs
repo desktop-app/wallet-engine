@@ -184,10 +184,13 @@ impl WalletClient {
         // Reject an impossible value before reading the mnemonic or creating a signed BOC.
         // Fees are intentionally not estimated here, so equality can still fail on-chain.
         let available = &account.balance_nanograms;
-        let Ok(requested) = request.intent.exact_value_total() else {
-            let error = WalletClientError::InvalidSendRequest;
-            self.fail_send(generation, error.to_string())?;
-            return Err(error);
+        let requested = match request.intent.exact_value_total_for_external() {
+            Ok(requested) => requested,
+            Err(error) => {
+                let error = WalletClientError::from(error);
+                self.fail_send(generation, error.to_string())?;
+                return Err(error);
+            }
         };
         if let Some(nanograms) = &requested
             && nanograms > available
@@ -195,6 +198,8 @@ impl WalletClient {
             let error = WalletClientError::InsufficientBalance {
                 available_nanograms: available.clone(),
                 requested_nanograms: nanograms.clone(),
+                operation_fee_nanograms: None,
+                operation_spend_nanograms: None,
             };
             self.fail_send(generation, error.to_string())?;
             return Err(error);

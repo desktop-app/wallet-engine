@@ -862,6 +862,7 @@ fn decode_transaction_request(
             }),
             bounce: message.address.is_bounceable(),
             state_init,
+            send_mode: None,
         });
     }
     let operation_id =

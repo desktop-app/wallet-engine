@@ -91,6 +91,7 @@ pub(crate) fn canonicalize_nft_transfer(
                 body: SendMessageBody::RawPayload { boc: body },
                 bounce: true,
                 state_init: None,
+                send_mode: None,
             }],
         },
     })

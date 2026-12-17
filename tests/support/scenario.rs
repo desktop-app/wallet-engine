@@ -1719,8 +1719,10 @@ impl ScenarioRunner {
                                     }),
                                     bounce: false,
                                     state_init: None,
+                                    send_mode: None,
                                 }],
                             },
+                            estimate_shortfall: false,
                         };
                         std::thread::spawn(move || {
                             let result = block_on(client.preview_send(request));
@@ -1750,6 +1752,7 @@ impl ScenarioRunner {
                                     }),
                                     bounce: false,
                                     state_init: None,
+                                    send_mode: None,
                                 }],
                             },
                         };

@@ -1,6 +1,6 @@
 //! Resource state and errors exposed by wallet operations.
 
-use super::AccountStatus;
+use super::{AccountStatus, SendIntentError};
 use crate::{HttpHostErrorKind, UnsignedDecimalString};
 
 /// Replaces control characters and bounds diagnostics stored in public errors.
@@ -254,6 +254,22 @@ pub enum WalletClientError {
         available_nanograms: UnsignedDecimalString,
         /// The requested transfer value, in nanograms.
         requested_nanograms: UnsignedDecimalString,
+        /// The wallet fee of this exact operation, in nanograms, present only
+        /// when a preview that asked for it established it from the
+        /// provider's emulations.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        operation_fee_nanograms: Option<UnsignedDecimalString>,
+        /// What this exact operation spends beyond the requested value, in
+        /// nanograms, present only when a preview that asked for the
+        /// operation's fee established it; `None` means unknown, never zero.
+        ///
+        /// Unlike `operation_fee_nanograms`, the root wallet transaction fee,
+        /// this counts the part of the forwarding fee that travels with each
+        /// message under send mode +1, and leaves out the action fee that a
+        /// message without +1 pays from its own value: the requested value
+        /// plus this amount is what the wallet would spend.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        operation_spend_nanograms: Option<UnsignedDecimalString>,
     },
     /// The requested exact value fits, but the value and emulated wallet fee do not.
     #[error(
@@ -266,6 +282,24 @@ pub enum WalletClientError {
         requested_nanograms: UnsignedDecimalString,
         /// The wallet transaction fee returned by emulation.
         estimated_fee_nanograms: UnsignedDecimalString,
+        /// The wallet fee of this exact operation, in nanograms, present only
+        /// when a preview that asked for it established it from the
+        /// provider's emulations.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        operation_fee_nanograms: Option<UnsignedDecimalString>,
+        /// What this exact operation spends beyond the requested value, in
+        /// nanograms, present only when a preview that asked for the
+        /// operation's fee established it; `None` means unknown, never zero.
+        ///
+        /// Unlike `operation_fee_nanograms`, the root wallet transaction fee,
+        /// this counts the part of the forwarding fee that travels with each
+        /// message under send mode +1, and leaves out the action fee that a
+        /// message without +1 pays from its own value. When it is present,
+        /// this refusal means that the requested value plus this amount
+        /// exceeds the balance, where equality fits, instead of a comparison
+        /// with `estimated_fee_nanograms`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        operation_spend_nanograms: Option<UnsignedDecimalString>,
     },
     /// The protected secret cannot be decoded as a valid wallet recovery phrase.
     #[error("the protected wallet secret is invalid")]
@@ -333,4 +367,145 @@ pub enum WalletClientError {
         /// Bounded developer-facing reason that contains no secret material.
         diagnostic: String,
     },
+    /// A message names a send mode that the engine cannot sign exactly as given.
+    ///
+    /// No signed message is produced for the request.
+    #[error("send mode {mode} is not supported: {diagnostic}")]
+    UnsupportedSendMode {
+        /// The refused mode exactly as the caller supplied it.
+        mode: i32,
+        /// A fixed reason that contains no message data or secret material.
+        diagnostic: String,
+    },
+}
+
+impl From<SendIntentError> for WalletClientError {
+    fn from(error: SendIntentError) -> Self {
+        match error {
+            SendIntentError::InvalidMessageCount | SendIntentError::WholeBalanceInBatch => {
+                Self::InvalidSendRequest
+            }
+            SendIntentError::UnsupportedSendMode { mode, reason } => Self::UnsupportedSendMode {
+                mode,
+                diagnostic: reason.to_string(),
+            },
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::WalletClientError;
+    use crate::UnsignedDecimalString;
+
+    /// Keeps the JSON of a funds refusal without an operation fee as it was,
+    /// reads that JSON without the field as `None`, and round-trips a fee.
+    #[test]
+    fn funds_refusals_serialize_an_absent_operation_fee_as_before() {
+        let legacy = [
+            r#"{"insufficientBalance":{"available_nanograms":"5","requested_nanograms":"7"}}"#,
+            r#"{"insufficientBalanceForFees":{"available_nanograms":"9","requested_nanograms":"7","estimated_fee_nanograms":"2"}}"#,
+        ];
+        let without_fee = [
+            WalletClientError::InsufficientBalance {
+                available_nanograms: UnsignedDecimalString::from(5_u64),
+                requested_nanograms: UnsignedDecimalString::from(7_u64),
+                operation_fee_nanograms: None,
+                operation_spend_nanograms: None,
+            },
+            WalletClientError::InsufficientBalanceForFees {
+                available_nanograms: UnsignedDecimalString::from(9_u64),
+                requested_nanograms: UnsignedDecimalString::from(7_u64),
+                estimated_fee_nanograms: UnsignedDecimalString::from(2_u64),
+                operation_fee_nanograms: None,
+                operation_spend_nanograms: None,
+            },
+        ];
+        for (json, error) in legacy.into_iter().zip(without_fee) {
+            assert_eq!(
+                serde_json::from_str::<WalletClientError>(json).expect("legacy JSON decodes"),
+                error
+            );
+            assert_eq!(
+                serde_json::to_string(&error).expect("refusal serializes"),
+                json
+            );
+        }
+
+        let with_fee = WalletClientError::InsufficientBalance {
+            available_nanograms: UnsignedDecimalString::from(5_u64),
+            requested_nanograms: UnsignedDecimalString::from(7_u64),
+            operation_fee_nanograms: Some(UnsignedDecimalString::from(419_405_u64)),
+            operation_spend_nanograms: None,
+        };
+        let json = serde_json::to_value(&with_fee).expect("refusal serializes");
+        assert_eq!(
+            json["insufficientBalance"]["operation_fee_nanograms"],
+            "419405"
+        );
+        assert_eq!(
+            serde_json::from_value::<WalletClientError>(json).expect("refusal decodes"),
+            with_fee
+        );
+        assert_eq!(
+            with_fee.to_string(),
+            "insufficient wallet balance: requested 7 nanograms, available 5"
+        );
+    }
+
+    /// Reads a funds refusal without the spend as `None`, omits an absent
+    /// spend and round-trips a positive one beside the fee, with the same
+    /// display text.
+    #[test]
+    fn funds_refusals_carry_an_optional_operation_spend() {
+        let short = |spend: Option<u64>| WalletClientError::InsufficientBalance {
+            available_nanograms: UnsignedDecimalString::from(5_u64),
+            requested_nanograms: UnsignedDecimalString::from(7_u64),
+            operation_fee_nanograms: Some(UnsignedDecimalString::from(419_380_u64)),
+            operation_spend_nanograms: spend.map(UnsignedDecimalString::from),
+        };
+        let short_for_fees = |spend: Option<u64>| WalletClientError::InsufficientBalanceForFees {
+            available_nanograms: UnsignedDecimalString::from(701_082_553_u64),
+            requested_nanograms: UnsignedDecimalString::from(700_614_284_u64),
+            estimated_fee_nanograms: UnsignedDecimalString::from(419_380_u64),
+            operation_fee_nanograms: Some(UnsignedDecimalString::from(419_380_u64)),
+            operation_spend_nanograms: spend.map(UnsignedDecimalString::from),
+        };
+        let rows = [
+            (
+                short(None),
+                short(Some(468_270)),
+                "insufficientBalance",
+                r#"{"insufficientBalance":{"available_nanograms":"5","requested_nanograms":"7","operation_fee_nanograms":"419380"}}"#,
+                "insufficient wallet balance: requested 7 nanograms, available 5",
+            ),
+            (
+                short_for_fees(None),
+                short_for_fees(Some(468_270)),
+                "insufficientBalanceForFees",
+                r#"{"insufficientBalanceForFees":{"available_nanograms":"701082553","requested_nanograms":"700614284","estimated_fee_nanograms":"419380","operation_fee_nanograms":"419380"}}"#,
+                "insufficient wallet balance including fees: requested 700614284 nanograms, estimated fee 419380 nanograms, available 701082553 nanograms",
+            ),
+        ];
+        for (without_spend, with_spend, variant, json, display) in rows {
+            assert_eq!(
+                serde_json::from_str::<WalletClientError>(json).expect("JSON decodes"),
+                without_spend
+            );
+            assert_eq!(
+                serde_json::to_string(&without_spend).expect("refusal serializes"),
+                json
+            );
+
+            let encoded = serde_json::to_value(&with_spend).expect("refusal serializes");
+            assert_eq!(encoded[variant]["operation_spend_nanograms"], "468270");
+            assert_eq!(encoded[variant]["operation_fee_nanograms"], "419380");
+            assert_eq!(
+                serde_json::from_value::<WalletClientError>(encoded).expect("refusal decodes"),
+                with_spend
+            );
+            assert_eq!(without_spend.to_string(), display);
+            assert_eq!(with_spend.to_string(), display);
+        }
+    }
 }

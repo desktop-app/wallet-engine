@@ -1,5 +1,6 @@
 use crate::block_tlb::ShardPfx;
 use crate::tlb_adapters::DictValAdapter;
+use crate::tlb_adapters::node_budget::WalkBudget;
 use std::collections::HashMap;
 use std::marker::PhantomData;
 use ton_core::bail_ton_core_data;
@@ -22,8 +23,10 @@ impl<VA: DictValAdapter> BinTree<VA> {
     }
 
     pub fn read(parser: &mut CellParser) -> Result<HashMap<ShardPfx, VA::ValType>, TonCoreError> {
+        // the depth limit alone leaves 2^60 paths over cells that share subtrees
+        let budget = WalkBudget::enter();
         let mut val = HashMap::new();
-        Self::read_impl(parser, ShardPfx::default(), &mut val)?;
+        Self::read_impl(parser, ShardPfx::default(), &mut val, &budget)?;
         Ok(val)
     }
 
@@ -31,7 +34,9 @@ impl<VA: DictValAdapter> BinTree<VA> {
         parser: &mut CellParser,
         cur_key: ShardPfx,
         cur_val: &mut HashMap<ShardPfx, VA::ValType>,
+        budget: &WalkBudget,
     ) -> Result<(), TonCoreError> {
+        budget.visit_node()?;
         if cur_key.bits_len > TON_MAX_SPLIT_DEPTH as u32 {
             bail_ton_core_data!(
                 "[read] BinTree depth exceeded: {} > {TON_MAX_SPLIT_DEPTH}",
@@ -48,13 +53,23 @@ impl<VA: DictValAdapter> BinTree<VA> {
             value: cur_key.value,
             bits_len: new_bits_len,
         };
-        Self::read_impl(&mut parser.read_next_ref()?.parser(), left_key, cur_val)?;
+        Self::read_impl(
+            &mut parser.read_next_ref()?.parser(),
+            left_key,
+            cur_val,
+            budget,
+        )?;
 
         let right_key = ShardPfx {
             value: cur_key.value | (1 << (64 - new_bits_len)),
             bits_len: new_bits_len,
         };
-        Self::read_impl(&mut parser.read_next_ref()?.parser(), right_key, cur_val)?;
+        Self::read_impl(
+            &mut parser.read_next_ref()?.parser(),
+            right_key,
+            cur_val,
+            budget,
+        )?;
         Ok(())
     }
 
@@ -167,6 +182,25 @@ mod tests {
         let mut parser = cell.parser();
         let parsed_data = BinTree::<DictValAdapterNum<u32, 32>>::read(&mut parser)?;
         assert_eq!(data, parsed_data);
+        Ok(())
+    }
+
+    #[test]
+    fn test_bin_tree_shared_cells_walk_is_bounded() -> anyhow::Result<()> {
+        // bt_leaf$0 under 60 levels of bt_fork$1 whose two references are one cell: 2^60 paths
+        let mut builder = TonCell::builder();
+        builder.write_bit(false)?;
+        builder.write_num(&7u32, 32)?;
+        let mut node = builder.build()?;
+        for _ in 0..TON_MAX_SPLIT_DEPTH {
+            let mut builder = TonCell::builder();
+            builder.write_bit(true)?;
+            builder.write_ref(node.clone())?;
+            builder.write_ref(node)?;
+            node = builder.build()?;
+        }
+        let result = BinTree::<DictValAdapterNum<u32, 32>>::read(&mut node.parser());
+        assert!(result.is_err_and(|err| err.to_string().contains("Too many nodes")));
         Ok(())
     }
 }

@@ -496,6 +496,17 @@ impl ScenarioHttpHost {
         }
         let rejected = state.emulation_rejected;
         drop(state);
+        let mut action = json!({
+            "success": !rejected,
+            "result_code": if rejected { 34 } else { 0 }
+        });
+        if !rejected {
+            // A created transfer reports the delivery of its message; every
+            // scenario preview sends exactly one.
+            action["tot_actions"] = json!(1);
+            action["skipped_actions"] = json!(0);
+            action["msgs_created"] = json!(1);
+        }
         Ok(response(
             request,
             json!({
@@ -512,10 +523,7 @@ impl ScenarioHttpHost {
                                 "success": !rejected,
                                 "exit_code": if rejected { 33 } else { 0 }
                             },
-                            "action": {
-                                "success": !rejected,
-                                "result_code": if rejected { 34 } else { 0 }
-                            }
+                            "action": action
                         }
                     }
                 },

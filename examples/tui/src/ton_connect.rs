@@ -529,6 +529,7 @@ async fn handle_transaction(
             match wallet_client
                 .preview_sign_message(SendPreviewRequest {
                     intent: intent.clone(),
+                    estimate_shortfall: false,
                 })
                 .await
             {
@@ -775,6 +776,7 @@ fn engine_transaction_intent(
             }),
             bounce: false,
             state_init,
+            send_mode: None,
         });
     }
     let operation_id = NonEmptyString::try_from(format!("ton-connect-{session_id}-{request_id}"))

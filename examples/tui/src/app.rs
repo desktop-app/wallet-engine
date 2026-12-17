@@ -629,12 +629,14 @@ impl App {
                 body: SendMessageBody::Empty,
                 bounce: false,
                 state_init: None,
+                send_mode: None,
             }],
         };
         self.status = Some("Checking transfer…".to_owned());
         match client
             .preview_send(SendPreviewRequest {
                 intent: intent.clone(),
+                estimate_shortfall: false,
             })
             .await
         {

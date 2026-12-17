@@ -159,8 +159,8 @@ impl WalletClient {
         };
         self.publish_send_workflow(generation, &workflow)?;
 
-        if send_request.intent.exact_value_total().is_err() {
-            let error = WalletClientError::InvalidSendRequest;
+        if let Err(error) = send_request.intent.exact_value_total() {
+            let error = WalletClientError::from(error);
             self.fail_send(generation, error.to_string())?;
             return Err(error);
         }

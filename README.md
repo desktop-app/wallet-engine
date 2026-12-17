@@ -756,8 +756,12 @@ flowchart TD
     EmulationResult -- wallet transaction failed --> Rejected
     EmulationResult -- wallet succeeded --> Fees
     Fees -- no --> FeeBalance["CALL ERROR<br/>InsufficientBalanceForFees"]
+    Delivery{"Wallet created every<br/>intent message?"}
+    Fees -- yes --> Delivery
+    Delivery -- none / only some --> Rejected
+    Delivery -- not reported --> EmulationFailed
     Result["RETURN VALUE<br/>SendPreview<br/>fees · actions · warnings · BOC"]
-    Fees -- yes --> Result
+    Delivery -- yes --> Result
 
     classDef result fill:#dcfce7,stroke:#15803d,color:#14532d;
     classDef callError fill:#fee2e2,stroke:#b91c1c,color:#7f1d1d;
@@ -767,8 +771,32 @@ flowchart TD
 ```
 
 Child transaction failures can make `traceSucceeded` false without rejecting
-the preview. Only failure of the source wallet transaction produces
-`EmulationRejected`.
+the preview. `EmulationRejected` comes only from the source wallet
+transaction: its compute or action phase failed, or it skipped or did not
+create an outgoing message of the intent, for example a send mode with +2
+(ignore errors) whose balance does not cover the message. The wallet's action
+counters show the delivery, or its `out_msgs` list when the counters are
+unusable; an answer that shows it in neither is `EmulationFailed`. A skipped
+message is a funds refusal only when the balance checks above establish one.
+`previewTonConnect` and NFT transfer previews take this path too.
+`previewSendBoc` emulates an opaque signed BOC without a message list, so it
+checks only that the wallet transaction succeeded, and `previewSignMessage`
+does not emulate.
+
+A `previewSend` request with `estimateShortfall` and exact values also asks
+for what the operation costs. `walletFeesNanograms` stays the root wallet
+transaction fee F, and the preview reports `operationSpendNanograms`, what
+the wallet spends beyond the values: with send mode +1 (pay fees separately:
+modes 3 and 19, and the mode-less default) F plus the part of the forwarding
+fee that travels with the message, and for modes 2 and 18, whose values pay
+the forwarding fee, F less the action fee. Such a preview succeeds only with a
+known spend and only when the values plus the spend fit the balance; equality
+fits, and one nanogram less is `InsufficientBalanceForFees` with the fee and
+the spend. When the wallet skipped every message, a zero-value companion
+emulated at the same block prices them, and the preview is the funds refusal
+with that fee and spend, or `EmulationRejected` where the spend fits. A
+refusal that established no amount carries none, and an unknown spend is never
+zero. Messages of one intent must share a fee kind for a spend to be known.
 
 ### Sign and submit a transfer
 
@@ -1150,7 +1178,8 @@ message could not be built. `EmulationFailed` means that the emulation service,
 transport, or response failed. `EmulationMessageNotAccepted` means that the
 current chain state rejected the external message, for example after another
 client advanced the wallet seqno. `EmulationRejected` means that the external
-message created a wallet transaction, but its compute or action phase failed.
+message created a wallet transaction, but its compute or action phase failed,
+or, for an intent preview, that it did not create every outgoing message.
 The last error includes the returned TVM phase codes.
 
 Handle every send phase explicitly:

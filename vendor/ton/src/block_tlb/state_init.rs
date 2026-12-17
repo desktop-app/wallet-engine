@@ -4,11 +4,21 @@ use crate::tlb_adapters::TLBHashMapE;
 use crate::ton_core::types::tlb_core::adapters::ConstLen;
 use std::collections::HashMap;
 use ton_core::TLB;
-use ton_core::cell::{TonCell, TonHash};
+use ton_core::bail_ton_core_data;
+use ton_core::cell::{CellBuilder, CellParser, TonCell, TonHash};
 use ton_core::errors::TonCoreError;
 use ton_core::traits::tlb::TLB;
 use ton_core::types::TonAddress;
 use ton_core::types::tlb_core::TLBRef;
+
+/// Libraries a `StateInit` may carry when it is written.
+///
+/// Reading is bound by the dictionary walk budget alone, chain data is parsed whatever it
+/// carries. Writing builds the dictionary again from the parsed map, a new cell tree per
+/// entry (about 3.7 KB and 3.4 us each), and a wallet request attaches a caller-supplied
+/// `StateInit` to each of up to 255 messages: a 97-byte dictionary of shared cells would be
+/// written back as 32768 entries per message. A deployment carries none, rarely a few.
+pub const STATE_INIT_MAX_WRITTEN_LIBS: usize = 16;
 
 // https://github.com/ton-blockchain/ton/blob/59a8cf0ae5c3062d14ec4c89a04fee80b5fd05c1/crypto/block/block.tlb#L281
 #[derive(Debug, Clone, PartialEq, TLB)]
@@ -18,8 +28,35 @@ pub struct StateInit {
     pub tick_tock: Option<TickTock>,
     pub code: Option<TLBRef<TonCell>>,
     pub data: Option<TLBRef<TonCell>>,
-    #[tlb(adapter = "TLBHashMapE::<DictKeyAdapterTonHash, DictValAdapterTLB<_>>::new(256)")]
+    #[tlb(adapter = "StateInitLibs")]
     pub library: HashMap<TonHash, SimpleLib>,
+}
+
+/// `library:(HashmapE 256 SimpleLib)` that refuses to write more than the limit above.
+struct StateInitLibs;
+
+impl StateInitLibs {
+    fn dict() -> TLBHashMapE<DictKeyAdapterTonHash, DictValAdapterTLB<SimpleLib>> {
+        TLBHashMapE::new(256)
+    }
+
+    fn read(&self, parser: &mut CellParser) -> Result<HashMap<TonHash, SimpleLib>, TonCoreError> {
+        Self::dict().read(parser)
+    }
+
+    fn write(
+        &self,
+        builder: &mut CellBuilder,
+        libs: &HashMap<TonHash, SimpleLib>,
+    ) -> Result<(), TonCoreError> {
+        if libs.len() > STATE_INIT_MAX_WRITTEN_LIBS {
+            bail_ton_core_data!(
+                "StateInit with {} libraries can't be written: limit is {STATE_INIT_MAX_WRITTEN_LIBS}",
+                libs.len()
+            );
+        }
+        Self::dict().write(builder, libs)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, TLB)]
@@ -57,8 +94,10 @@ impl StateInit {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::block_tlb::{CommonMsgInfoInt, Msg};
     use std::str::FromStr;
     use ton_core::cell::TonCell;
+    use ton_core::types::tlb_core::{EitherRefLayout, TLBEitherRef};
 
     #[test]
     fn test_state_init_regular_contract() -> anyhow::Result<()> {
@@ -94,6 +133,69 @@ mod tests {
         let address = state_init.derive_address(0)?;
         let exp_addr = TonAddress::from_str("EQAdltEfzXG_xteLFaKFGd-HPVKrEJqv_FdC7z2roOddRNdM")?;
         assert_eq!(address, exp_addr);
+        Ok(())
+    }
+
+    fn state_init_with_libs(count: usize) -> anyhow::Result<StateInit> {
+        let mut state_init = StateInit::new(TonCell::empty().clone(), TonCell::empty().clone());
+        for index in 0..count as u32 {
+            let mut builder = TonCell::builder();
+            builder.write_num(&index, 32)?;
+            let root = builder.build()?;
+            let lib = SimpleLib {
+                public: index % 2 == 0,
+                root: root.clone().into(),
+            };
+            assert!(
+                state_init
+                    .library
+                    .insert(root.hash()?.clone(), lib)
+                    .is_none()
+            );
+        }
+        Ok(state_init)
+    }
+
+    #[test]
+    fn test_state_init_written_libs_limit() -> anyhow::Result<()> {
+        let at_limit = state_init_with_libs(STATE_INIT_MAX_WRITTEN_LIBS)?;
+        assert_eq!(StateInit::from_boc(at_limit.to_boc()?)?, at_limit);
+
+        let over_limit = state_init_with_libs(STATE_INIT_MAX_WRITTEN_LIBS + 1)?;
+        let err = over_limit.to_cell().unwrap_err().to_string();
+        assert!(err.contains("17 libraries can't be written"), "{err}");
+        assert!(over_limit.to_boc().is_err());
+        assert!(over_limit.cell_hash().is_err());
+
+        // the message that would carry it is refused as a whole, inline or by reference
+        let mut msg = Msg::new(CommonMsgInfoInt::default(), TonCell::empty().clone());
+        msg.init = Some(TLBEitherRef::new(over_limit.clone()));
+        assert!(msg.to_cell().is_err());
+        msg.init = Some(TLBEitherRef::new_with_layout(
+            over_limit.clone(),
+            EitherRefLayout::ToRef,
+        ));
+        assert!(msg.to_cell().is_err());
+        msg.init = Some(TLBEitherRef::new(at_limit));
+        assert_eq!(Msg::<TonCell>::from_cell(&msg.to_cell()?)?.init, msg.init);
+        Ok(())
+    }
+
+    #[test]
+    fn test_state_init_reads_more_libs_than_it_writes() -> anyhow::Result<()> {
+        // chain data: _ split_depth:(Maybe (## 5)) special:(Maybe TickTock) code:(Maybe ^Cell)
+        // data:(Maybe ^Cell) library:(HashmapE 256 SimpleLib), written without the limit
+        let expected = state_init_with_libs(300)?;
+        let mut builder = TonCell::builder();
+        builder.write_num(&0b0011u8, 4)?;
+        builder.write_ref(TonCell::empty().clone())?;
+        builder.write_ref(TonCell::empty().clone())?;
+        StateInitLibs::dict().write(&mut builder, &expected.library)?;
+        let cell = builder.build()?;
+
+        let parsed = StateInit::from_cell(&cell)?;
+        assert_eq!(parsed, expected);
+        assert!(parsed.to_cell().is_err());
         Ok(())
     }
 }

@@ -216,6 +216,8 @@ fn preview_rejects_an_amount_larger_than_the_fresh_balance() {
             WalletClientError::InsufficientBalance {
                 available_nanograms: decimal(grams(1).as_nanograms()),
                 requested_nanograms: decimal(grams(100).as_nanograms()),
+                operation_fee_nanograms: None,
+                operation_spend_nanograms: None,
             },
         ))
         .then(protected_secret_was_not_read())
@@ -530,6 +532,8 @@ fn exact_preview_rejects_a_value_that_leaves_no_balance_for_fees() {
                 available_nanograms: decimal("1000000000"),
                 requested_nanograms: decimal("1000000000"),
                 estimated_fee_nanograms: decimal("1000000"),
+                operation_fee_nanograms: None,
+                operation_spend_nanograms: None,
             },
         ))
         .then(protected_secret_was_not_read())
@@ -555,6 +559,8 @@ fn exact_preview_requires_a_positive_remainder_after_the_estimated_fee() {
                 available_nanograms: decimal("1000000000"),
                 requested_nanograms: decimal("999000000"),
                 estimated_fee_nanograms: decimal("1000000"),
+                operation_fee_nanograms: None,
+                operation_spend_nanograms: None,
             },
         ))
         .then(protected_secret_was_not_read())
@@ -1433,6 +1439,8 @@ fn zero_balance_is_reported_as_insufficient_for_a_positive_transfer() {
             WalletClientError::InsufficientBalance {
                 available_nanograms: decimal("0"),
                 requested_nanograms: decimal("1"),
+                operation_fee_nanograms: None,
+                operation_spend_nanograms: None,
             },
         ))
         .run();
@@ -1526,6 +1534,8 @@ fn amount_larger_than_the_fresh_balance_fails_before_signing() {
             WalletClientError::InsufficientBalance {
                 available_nanograms: decimal(grams(1).as_nanograms()),
                 requested_nanograms: decimal(grams(100).as_nanograms()),
+                operation_fee_nanograms: None,
+                operation_spend_nanograms: None,
             },
         ))
         .then(snapshot().send_phase(SendPhase::Failed))

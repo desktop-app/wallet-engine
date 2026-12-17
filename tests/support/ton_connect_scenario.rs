@@ -1769,6 +1769,7 @@ impl ScenarioRunner {
                         .as_ref()
                         .map(|value| Boc::try_from(value.as_bytes().to_vec()))
                         .transpose()?,
+                    send_mode: None,
                 })
             })
             .collect::<TestResult<Vec<_>>>()?;
